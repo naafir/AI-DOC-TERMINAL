@@ -1,0 +1,13 @@
+# Web framework used to build the REST API.
+flask==3.0.3
+
+# Official Google GenAI SDK - used to talk to the Gemini API.
+google-genai==1.2.0
+
+# Loads variables from a .env file into environment variables (os.environ).
+python-dotenv==1.0.1
+
+# Used by the terminal client to make HTTP requests to the Flask server.
+# Included here too so the server's virtual environment can also be used
+# for quick manual testing/scripting if needed.
+requests==2.32.3

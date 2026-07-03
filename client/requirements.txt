@@ -1,0 +1,11 @@
+# Used to send HTTP requests to the Flask backend (POST /prompt, GET /health).
+# This is the ONLY way the client talks to the AI - it NEVER imports the
+# Gemini SDK directly.
+requests==2.32.3
+
+# Cross-platform terminal text coloring (works on Windows, macOS, Linux).
+colorama==0.4.6
+
+# Rich terminal UI toolkit - used for the startup banner, spinners,
+# panels, and styled text output.
+rich==13.7.1
