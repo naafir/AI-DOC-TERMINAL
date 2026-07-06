@@ -80,11 +80,12 @@ class Config:
     # raising an exception - we handle that None case explicitly in validate().
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-    # The model name is intentionally hardcoded per the project spec.
-    # In a larger production system, you MIGHT make this an env var too
-    # (so you can swap models without a code deploy), but hardcoding it
-    # here keeps the learning project simple and explicit.
-    MODEL_NAME = "gemini-2.5-flash"
+    # The model name is read from an environment variable, with a sensible
+    # default, so you can switch models (e.g. to try a newer/cheaper/more
+    # powerful one) just by editing .env - no code changes or redeploys
+    # needed. This is the same reasoning as GEMINI_API_KEY: keep things
+    # that might change between environments OUT of hardcoded source code.
+    MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
     # ------------------------------------------------------------------
     # FLASK SERVER CONFIGURATION
@@ -115,8 +116,11 @@ class Config:
     # temperature: controls randomness/creativity of output.
     #   0.0 = fully deterministic (same input -> same output almost always)
     #   1.0+ = more random/creative, more prone to "hallucination-like" variety
-    # 0.7 is a common default that balances coherence with variety.
-    TEMPERATURE = float(os.environ.get("GEMINI_TEMPERATURE", 0.7))
+    # We default to 0.2 (rather than a more "creative" value like 0.7)
+    # because this project's persona prioritizes accuracy and consistency
+    # over variety - a lower temperature makes Gemini stick closer to the
+    # most likely/well-supported answer instead of exploring alternatives.
+    TEMPERATURE = float(os.environ.get("GEMINI_TEMPERATURE", 0.2))
 
     # max_output_tokens: hard ceiling on how long the model's response can be.
     # Tokens are roughly ~4 characters of English text each. We cap this to
@@ -128,12 +132,74 @@ class Config:
     # our Flask worker thread forever - a serious production bug.
     GEMINI_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", 30))
 
+    # system_instruction shapes the model's PERSONA/behavior across every
+    # request - it's separate from the user's own prompt text. We read it
+    # from an env var (with a sensible default below) so you can change
+    # the assistant's personality/rules just by editing .env, no code
+    # changes.
+    #
+    # WHY A MULTI-LINE DEFAULT STRING HERE?
+    # This default enforces a strict "output contract": concise, accurate,
+    # rejects small talk, self-verifies before answering, and always
+    # includes exactly two examples. Encoding rules like this in the
+    # system_instruction (rather than trying to filter/post-process
+    # Gemini's output after the fact) is the standard way to control an
+    # LLM's behavior - you're instructing the model itself, not patching
+    # its output afterward.
+    SYSTEM_INSTRUCTION = os.environ.get(
+        "GEMINI_SYSTEM_INSTRUCTION",
+        (
+            "You are a precise technical assistant. Your response will be "
+            "placed into a structured format with fields: is_question, "
+            "answer, examples, confidence. Follow these rules for filling "
+            "them in, with no exceptions:\n\n"
+            "1. is_question - Set to false if the user's message is a "
+            "greeting, small talk, thanks, or anything with no genuine "
+            "technical question/task in it (e.g. 'hello', 'how are you', "
+            "'thanks'). Set to true only for genuine technical/informational "
+            "questions or tasks.\n\n"
+            "2. answer - If is_question is false, put a short single "
+            "sentence here asking the user to state their actual question - "
+            "do not attempt to actually chat/engage with the small talk. "
+            "If is_question is true, put your concise, accurate answer here. "
+            "Before finalizing it, silently double-check it for factual and "
+            "logical errors - never show that checking process, only the "
+            "final verified answer. No filler, no pleasantries, no restating "
+            "the question.\n\n"
+            "3. examples - If is_question is false, this must be an empty "
+            "list. If is_question is true, this must contain EXACTLY two "
+            "concrete examples directly relevant to the specific question "
+            "asked (e.g. two code snippets, two use cases, two before/after "
+            "comparisons - whichever fits). Never vague or generic examples. "
+            "IMPORTANT: if an example is code, it MUST use actual newline "
+            "characters and proper indentation between lines/statements - "
+            "never write multiple lines of code as one run-together line "
+            "separated only by spaces.\n\n"
+            "4. confidence - Set to 'high', 'medium', or 'low' based on how "
+            "confident you are in 'answer' after double-checking it. Use "
+            "'low' or 'medium' honestly rather than defaulting to 'high'."
+        ),
+    )
+
     # ------------------------------------------------------------------
     # LOGGING CONFIGURATION
     # ------------------------------------------------------------------
 
     LOG_DIR = os.environ.get("LOG_DIR", "logs")
     LOG_FILE = os.path.join(LOG_DIR, "server.log")
+
+    # WHY CREATE THE LOGS FOLDER HERE, AT MODULE-IMPORT TIME?
+    # utils.py sets up the logger (and opens LOG_FILE for writing) the
+    # moment IT is imported - which happens as a side effect of
+    # `from routes import api` at the top of app.py, BEFORE create_app()
+    # ever calls Config.validate(). If we only created this folder inside
+    # validate(), the logger would try to open a file inside a
+    # directory that doesn't exist yet and crash with FileNotFoundError.
+    # Creating it here, right when config.py itself is first imported,
+    # guarantees the folder exists before ANY other file (including
+    # utils.py) can possibly need it. exist_ok=True makes this safe to
+    # run every time the app starts, even if the folder is already there.
+    os.makedirs(LOG_DIR, exist_ok=True)
 
     @staticmethod
     def validate():
@@ -188,7 +254,6 @@ class Config:
             print("=" * 60 + "\n")
             sys.exit(1)
 
-        # Ensure the logs directory exists before any logger tries to write
-        # to it. exist_ok=True prevents an exception if the folder is
-        # already there (idempotent operation).
-        os.makedirs(Config.LOG_DIR, exist_ok=True)
+        # Note: the logs/ directory is already guaranteed to exist by the
+        # os.makedirs() call above at class-definition time (module import),
+        # so we don't need to repeat it here - see the comment above LOG_FILE.

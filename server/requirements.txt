@@ -2,7 +2,19 @@
 flask==3.0.3
 
 # Official Google GenAI SDK - used to talk to the Gemini API.
-google-genai==1.2.0
+# Not pinned to an old exact version - older releases require an older,
+# narrower pydantic version range, which can force pip to DOWNGRADE the
+# pydantic already installed in your venv to one with no pre-built wheel
+# for newer Python versions, triggering a failed from-source build.
+google-genai>=1.20
+
+# Used to define the structured output schema (response_schema) that we
+# force Gemini's JSON responses to match - see gemini_service.py.
+# Not pinned to an exact version so pip can pick whichever release has a
+# pre-built package for your specific Python version - older pinned
+# versions can force a from-source build (requiring a Rust compiler) on
+# very new Python releases.
+pydantic>=2.10
 
 # Loads variables from a .env file into environment variables (os.environ).
 python-dotenv==1.0.1

@@ -49,6 +49,7 @@ from google.genai import errors as genai_errors
 
 from config import Config
 from utils import logger
+from schemas import AssistantResponse
 
 
 # ----------------------------------------------------------------------
@@ -105,9 +106,10 @@ class GeminiAPIError(GeminiServiceError):
 _client = genai.Client(api_key=Config.GEMINI_API_KEY)
 
 
-def generate_response(prompt: str) -> str:
+def generate_response(prompt: str):
     """
-    Send a prompt to the Gemini model and return its text response.
+    Send a prompt to the Gemini model and return its STRUCTURED response
+    (matching the AssistantResponse schema) along with token usage stats.
 
     This is the ONE function routes.py calls. Everything about HOW we talk
     to Gemini (which model, what temperature, error translation) is hidden
@@ -117,7 +119,13 @@ def generate_response(prompt: str) -> str:
         prompt (str): The user's already-validated, non-empty prompt text.
 
     RETURNS:
-        str: The model's generated text response.
+        tuple (result: dict, usage: dict)
+        `result` has keys "is_question", "answer", "examples", "confidence"
+        - the exact shape defined in schemas.AssistantResponse.
+        `usage` contains "prompt_tokens", "response_tokens", and
+        "total_tokens" - useful for monitoring cost/consumption per
+        request, since Gemini (like all LLM APIs) bills by token count,
+        not by character count or request count.
 
     RAISES:
         GeminiAuthError:    invalid/missing API key.
@@ -144,13 +152,22 @@ def generate_response(prompt: str) -> str:
 
             # system_instruction: a persistent instruction that shapes the
             # model's behavior/persona across the whole conversation turn,
-            # separate from the user's own prompt text. We use it here to
-            # nudge the model toward concise, helpful answers, similar to
-            # a "system prompt" you may have heard of in chat APIs.
-            system_instruction=(
-                "You are a helpful, concise AI assistant running inside a "
-                "learning project. Answer clearly and directly."
-            ),
+            # separate from the user's own prompt text. We read this from
+            # Config (which itself reads GEMINI_SYSTEM_INSTRUCTION from
+            # .env, falling back to a built-in default) so the persona can
+            # be changed without touching this file at all - similar to
+            # how MODEL_NAME works.
+            system_instruction=Config.SYSTEM_INSTRUCTION,
+
+            # response_mime_type + response_schema together are what turn
+            # on STRUCTURED OUTPUT. Instead of Gemini returning freeform
+            # text that we HOPE follows our rules (like the two-examples
+            # rule), Google's servers use constrained decoding to
+            # guarantee the response is valid JSON matching the exact
+            # shape of AssistantResponse (see schemas.py). This is a
+            # structural guarantee, not a prompt suggestion.
+            response_mime_type="application/json",
+            response_schema=AssistantResponse,
         )
 
         # client.models.generate_content() is the core SDK call that
@@ -168,27 +185,52 @@ def generate_response(prompt: str) -> str:
 
         elapsed = time.perf_counter() - start_time
 
-        # response.text is a convenience property the SDK provides that
-        # extracts and concatenates the plain text out of the (potentially
-        # multi-part) response structure, so we don't have to manually
-        # walk response.candidates[0].content.parts ourselves.
-        text = response.text
+        # response.parsed is a convenience property the SDK provides ONLY
+        # when response_schema was set - it takes the raw JSON text Gemini
+        # produced and automatically instantiates it into our
+        # AssistantResponse pydantic class, validating every field's type
+        # along the way. This is much safer than doing json.loads(response.text)
+        # ourselves, because pydantic will raise a clear validation error
+        # immediately if Gemini ever produced something that doesn't fully
+        # match the schema, instead of us discovering a missing/wrong field
+        # later deep in routes.py or the client.
+        parsed: AssistantResponse = response.parsed
 
-        # Defensive check: Gemini can, in rare cases (e.g. safety filters
-        # blocking all candidates), return a response with no usable text.
-        # We treat that as an API error rather than silently returning None
-        # to the client, so the failure is visible and logged.
-        if not text:
+        if parsed is None:
             raise GeminiAPIError(
-                "Gemini returned an empty response "
-                "(the prompt may have been blocked by safety filters)."
+                "Gemini returned a response that could not be parsed into "
+                "the expected structured format "
+                "(it may have been blocked by safety filters)."
             )
+
+        # response.usage_metadata is populated by the SDK on every
+        # successful call and tells us EXACTLY how many tokens were
+        # consumed - this is what Gemini actually bills you on, not
+        # character count. We extract it defensively with getattr() since
+        # some fields can be None depending on model/config (e.g. thinking
+        # models add a separate thoughts_token_count we don't track here).
+        usage_metadata = response.usage_metadata
+        usage = {
+            "prompt_tokens": getattr(usage_metadata, "prompt_token_count", None) or 0,
+            "response_tokens": getattr(usage_metadata, "candidates_token_count", None) or 0,
+            "total_tokens": getattr(usage_metadata, "total_token_count", None) or 0,
+        }
 
         logger.info(
             f"Gemini call succeeded in {elapsed:.3f}s "
-            f"(prompt_len={len(prompt)}, response_len={len(text)})"
+            f"(is_question={parsed.is_question}, confidence={parsed.confidence}, "
+            f"prompt_tokens={usage['prompt_tokens']}, "
+            f"response_tokens={usage['response_tokens']}, "
+            f"total_tokens={usage['total_tokens']})"
         )
-        return text
+
+        # We convert the pydantic model to a plain dict here (rather than
+        # returning the AssistantResponse object itself) because routes.py
+        # only knows about plain dicts/JSON - keeping pydantic as an
+        # implementation detail local to THIS file, same reasoning as why
+        # routes.py never imports google.genai directly.
+        result = parsed.model_dump()
+        return result, usage
 
     # ------------------------------------------------------------------
     # ERROR TRANSLATION

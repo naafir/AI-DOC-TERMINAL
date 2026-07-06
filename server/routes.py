@@ -44,6 +44,7 @@ WHAT YOUR MENTOR MIGHT ASK:
 
 from flask import Blueprint, jsonify, request
 
+from config import Config
 from gemini_service import (
     generate_response,
     GeminiAuthError,
@@ -74,6 +75,12 @@ def index():
             {
                 "service": "AI Assistant Backend",
                 "status": "running",
+                # We report the ACTUAL model currently configured (read from
+                # Config, which itself reads GEMINI_MODEL from .env) rather
+                # than a hardcoded string, so any client asking this
+                # endpoint always sees the truth - even if the model is
+                # changed via .env without anyone updating client code.
+                "model": Config.MODEL_NAME,
                 "endpoints": {
                     "GET /": "This message.",
                     "GET /health": "Health check endpoint.",
@@ -110,8 +117,17 @@ def prompt():
     Expected request body (JSON):
         { "prompt": "Hello, Gemini!" }
 
-    Success response (200):
-        { "response": "Hi there! How can I help you today?" }
+    Success response (200) - structured output:
+        {
+            "is_question": true,
+            "answer": "A palindrome check compares a string to its reverse.",
+            "examples": ["s = 'racecar'; s == s[::-1]  # True", "s = 'hello'; s == s[::-1]  # False"],
+            "confidence": "high",
+            "usage": {"prompt_tokens": 12, "response_tokens": 45, "total_tokens": 57}
+        }
+        If the user's message wasn't a real question (e.g. a greeting),
+        "is_question" is false, "answer" holds a short clarification
+        request, and "examples" is an empty list.
 
     Error responses:
         400 - malformed/missing/empty prompt
@@ -151,9 +167,36 @@ def prompt():
         # Call into the service layer. This is the ONLY line in this
         # entire file that "knows" an AI call is about to happen - routes.py
         # doesn't know or care HOW generate_response() talks to Gemini.
-        ai_response = generate_response(clean_prompt)
+        # generate_response now returns (result, usage):
+        #   result -> dict matching schemas.AssistantResponse:
+        #             {"is_question", "answer", "examples", "confidence"}
+        #   usage  -> dict of token counts.
+        result, usage = generate_response(clean_prompt)
 
-        return jsonify({"response": ai_response}), 200
+        logger.info(
+            f"Token usage for this request: "
+            f"prompt={usage['prompt_tokens']}, "
+            f"response={usage['response_tokens']}, "
+            f"total={usage['total_tokens']}"
+        )
+
+        # We return the structured fields directly (rather than flattening
+        # them into a single "response" string) so the client can make
+        # real decisions based on them - e.g. checking is_question before
+        # deciding whether to render examples at all, instead of trying to
+        # detect that from prose text.
+        return (
+            jsonify(
+                {
+                    "is_question": result["is_question"],
+                    "answer": result["answer"],
+                    "examples": result["examples"],
+                    "confidence": result["confidence"],
+                    "usage": usage,
+                }
+            ),
+            200,
+        )
 
     # We catch our custom exception TYPES (defined in gemini_service.py)
     # individually, in order from MOST specific to LEAST specific, so each
